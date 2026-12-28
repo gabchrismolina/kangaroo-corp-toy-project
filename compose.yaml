@@ -1,0 +1,228 @@
+# The current customer search and the three approaches, side by side. See docker/approaches/README.md.
+#   ./docker/setup-env.sh && docker compose up -d --build
+#
+# Current:    http://localhost:8080  Original search, for comparison
+# Approach 1: http://localhost:8081  Combined MySQL design
+# Approach 2: http://localhost:8082  Full-text word index
+# Approach 3: http://localhost:8083  Meilisearch
+name: kangaroo-approaches
+
+# Secrets come from .env, which Git ignores; docker/setup-env.sh creates them.
+x-secrets: &secrets
+  APP_KEY: ${DOCKER_APP_KEY:?run docker/setup-env.sh first}
+  DB_PASSWORD: ${DOCKER_DB_PASSWORD:?run docker/setup-env.sh first}
+
+# Each approach's other settings are mounted as Laravel's .env rather than passed
+# as real environment variables, which would override phpunit.xml and point the
+# test suite at MySQL instead of in-memory SQLite.
+#
+# Each site tags its own copy of the same image. They build in parallel, and
+# sharing one tag fails with "image already exists". The layers are shared.
+x-app: &app
+  build: .
+  environment: *secrets
+  healthcheck:
+    test: ["CMD", "curl", "-fsS", "http://localhost/up"]
+    interval: 10s
+    timeout: 5s
+    retries: 5
+
+# One-shot: loads the customers, then builds the approach's index.
+# Safe to re-run; it skips whatever is already in place.
+x-setup: &setup
+  pull_policy: never # built by the app services
+  environment: *secrets
+  command: sh -c "php artisan migrate --force && php artisan db:seed --force && php artisan search:prepare"
+
+x-db: &db
+  image: mysql:8.0
+  environment:
+    MYSQL_DATABASE: vokke_kangaroo
+    MYSQL_USER: kangaroo
+    MYSQL_PASSWORD: ${DOCKER_DB_PASSWORD:?run docker/setup-env.sh first}
+    MYSQL_ROOT_PASSWORD: ${DOCKER_DB_ROOT_PASSWORD:?run docker/setup-env.sh first}
+  healthcheck:
+    # TCP, not the socket: the image's temporary init server is socket-only.
+    test: ["CMD-SHELL", "mysql -h127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD -e 'SELECT 1' $$MYSQL_DATABASE"]
+    interval: 5s
+    timeout: 5s
+    retries: 30
+
+# Must be set before the full-text index is built: index words of two or more
+# characters, including common ones such as "the".
+x-fulltext: &fulltext ["mysqld", "--innodb-ft-min-token-size=2", "--innodb-ft-enable-stopword=OFF"]
+
+services:
+  # --- Current: original search, no extra indexes or settings ---
+  current:
+    <<: *app
+    image: kangaroo-current
+    ports:
+      - "127.0.0.1:8080:80"
+    volumes: &volumes-current
+      - ./docker/approaches/current.conf:/var/www/html/.env:ro
+      - ./app:/var/www/html/app
+      - ./config:/var/www/html/config
+      - ./database:/var/www/html/database
+      - ./resources:/var/www/html/resources
+      - ./routes:/var/www/html/routes
+      - ./tests:/var/www/html/tests
+      - ./phpunit.xml:/var/www/html/phpunit.xml:ro
+      - ./mock-db-fake-data.zip:/var/www/html/mock-db-fake-data.zip:ro
+    depends_on:
+      current-setup:
+        condition: service_completed_successfully
+
+  current-setup:
+    <<: *setup
+    image: kangaroo-current
+    volumes: *volumes-current
+    depends_on:
+      current-db:
+        condition: service_healthy
+
+  current-db:
+    <<: *db
+    ports:
+      - "127.0.0.1:3310:3306"
+    volumes:
+      - current-db:/var/lib/mysql
+
+  # --- Approach 1: Combined MySQL design ---
+  approach-1:
+    <<: *app
+    image: kangaroo-approach-1
+    ports:
+      - "127.0.0.1:8081:80"
+    volumes: &volumes-1
+      - ./docker/approaches/approach-1.conf:/var/www/html/.env:ro
+      - ./app:/var/www/html/app
+      - ./config:/var/www/html/config
+      - ./database:/var/www/html/database
+      - ./resources:/var/www/html/resources
+      - ./routes:/var/www/html/routes
+      - ./tests:/var/www/html/tests
+      - ./phpunit.xml:/var/www/html/phpunit.xml:ro
+      - ./mock-db-fake-data.zip:/var/www/html/mock-db-fake-data.zip:ro
+    depends_on:
+      approach-1-setup:
+        condition: service_completed_successfully
+
+  approach-1-setup:
+    <<: *setup
+    image: kangaroo-approach-1
+    volumes: *volumes-1
+    depends_on:
+      approach-1-db:
+        condition: service_healthy
+
+  approach-1-db:
+    <<: *db
+    command: *fulltext
+    ports:
+      - "127.0.0.1:3311:3306"
+    volumes:
+      - approach-1-db:/var/lib/mysql
+
+  # --- Approach 2: Full-text word index ---
+  approach-2:
+    <<: *app
+    image: kangaroo-approach-2
+    ports:
+      - "127.0.0.1:8082:80"
+    volumes: &volumes-2
+      - ./docker/approaches/approach-2.conf:/var/www/html/.env:ro
+      - ./app:/var/www/html/app
+      - ./config:/var/www/html/config
+      - ./database:/var/www/html/database
+      - ./resources:/var/www/html/resources
+      - ./routes:/var/www/html/routes
+      - ./tests:/var/www/html/tests
+      - ./phpunit.xml:/var/www/html/phpunit.xml:ro
+      - ./mock-db-fake-data.zip:/var/www/html/mock-db-fake-data.zip:ro
+    depends_on:
+      approach-2-setup:
+        condition: service_completed_successfully
+
+  approach-2-setup:
+    <<: *setup
+    image: kangaroo-approach-2
+    volumes: *volumes-2
+    depends_on:
+      approach-2-db:
+        condition: service_healthy
+
+  approach-2-db:
+    <<: *db
+    command: *fulltext
+    ports:
+      - "127.0.0.1:3312:3306"
+    volumes:
+      - approach-2-db:/var/lib/mysql
+
+  # --- Approach 3: Meilisearch ---
+  approach-3:
+    <<: *app
+    image: kangaroo-approach-3
+    environment:
+      <<: *secrets
+      MEILISEARCH_KEY: ${DOCKER_MEILI_KEY:?run docker/setup-env.sh first}
+    ports:
+      - "127.0.0.1:8083:80"
+    volumes: &volumes-3
+      - ./docker/approaches/approach-3.conf:/var/www/html/.env:ro
+      - ./app:/var/www/html/app
+      - ./config:/var/www/html/config
+      - ./database:/var/www/html/database
+      - ./resources:/var/www/html/resources
+      - ./routes:/var/www/html/routes
+      - ./tests:/var/www/html/tests
+      - ./phpunit.xml:/var/www/html/phpunit.xml:ro
+      - ./mock-db-fake-data.zip:/var/www/html/mock-db-fake-data.zip:ro
+    depends_on:
+      approach-3-setup:
+        condition: service_completed_successfully
+
+  approach-3-setup:
+    <<: *setup
+    image: kangaroo-approach-3
+    environment:
+      <<: *secrets
+      MEILISEARCH_KEY: ${DOCKER_MEILI_KEY:?run docker/setup-env.sh first}
+    volumes: *volumes-3
+    depends_on:
+      approach-3-db:
+        condition: service_healthy
+      approach-3-meilisearch:
+        condition: service_healthy
+
+  approach-3-db:
+    <<: *db
+    ports:
+      - "127.0.0.1:3313:3306"
+    volumes:
+      - approach-3-db:/var/lib/mysql
+
+  approach-3-meilisearch:
+    image: getmeili/meilisearch:v1.60.2
+    environment:
+      MEILI_ENV: development
+      MEILI_MASTER_KEY: ${DOCKER_MEILI_KEY:?run docker/setup-env.sh first}
+      MEILI_NO_ANALYTICS: "true"
+    mem_limit: 3g # as in the report's benchmark
+    ports:
+      - "127.0.0.1:7713:7700"
+    volumes:
+      - approach-3-meili:/meili_data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:7700/health"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  current-db:
+  approach-1-db:
+  approach-2-db:
+  approach-3-db:
+  approach-3-meili:

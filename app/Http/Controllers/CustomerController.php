@@ -3,24 +3,16 @@
 namespace App\Http\Controllers;
 
 use App\Models\Customer;
+use App\Search\CustomerSearch;
 use Illuminate\Http\Request;
 
 class CustomerController extends Controller
 {
-    public function index(Request $request)
+    public function index(Request $request, CustomerSearch $customerSearch)
     {
-        $query = Customer::query();
+        $search = $request->input('search');
 
-        if ($search = $request->input('search')) {
-            $query->where(function ($q) use ($search) {
-                $q->where('name', 'like', "%{$search}%")
-                  ->orWhere('email', 'like', "%{$search}%")
-                  ->orWhere('phone', 'like', "%{$search}%")
-                  ->orWhere('company', 'like', "%{$search}%");
-            });
-        }
-
-        $customers = $query->latest()->paginate(10)->withQueryString();
+        $customers = $customerSearch->paginate($search)->withQueryString();
 
         return view('customers.index', compact('customers', 'search'));
     }
